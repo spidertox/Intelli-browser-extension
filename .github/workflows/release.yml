@@ -1,0 +1,111 @@
+name: Build & Publish Intelli Browser Bridge Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate Extension & Scripts
+        id: meta
+        run: |
+          python3 - <<'PYEOF'
+          import base64, hashlib, json
+          with open('manifest.json', 'r', encoding='utf-8') as f:
+              m = json.load(f)
+          der = base64.b64decode(m['key'])
+          ext_id = ''.join(chr(ord('a') + int(c, 16)) for c in hashlib.sha256(der).hexdigest()[:32])
+          assert ext_id == 'kbdjcdlfeoijcchepbldpldeaeijgibi', f'Unexpected ID: {ext_id}'
+          with open('manifest.json', 'r', encoding='utf-8') as f:
+              pass
+          print('Validated extension ID:', ext_id, 'version:', m['version'])
+          PYEOF
+          for f in popup.js confirm.js overlay.js page-agent.js; do
+            node --check "$f"
+          done
+          for f in background.js bg/*.js; do
+            node --input-type=module --check < "$f"
+          done
+          VERSION="$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Package Extension ZIPs
+        id: pkg
+        run: |
+          mkdir -p release_output stage_unpacked stage_webstore
+          VERSION="${{ steps.meta.outputs.version }}"
+
+          # Copy extension runtime files (excluding git/CI/docs)
+          cp -r manifest.json background.js bg icons overlay.js page-agent.js popup.html popup.js confirm.html confirm.js ui.css LICENSE PRIVACY.md stage_unpacked/
+          cp -r stage_unpacked/* stage_webstore/
+
+          # Chrome Web Store rejects manifests with a pinned "key" field
+          python3 - <<'PYEOF'
+          import json
+          p = 'stage_webstore/manifest.json'
+          with open(p, 'r', encoding='utf-8') as f:
+              m = json.load(f)
+          m.pop('key', None)
+          with open(p, 'w', encoding='utf-8') as f:
+              json.dump(m, f, indent=2)
+              f.write('\n')
+          PYEOF
+
+          UNPACKED_ZIP="intelli-browser-bridge-v${VERSION}.zip"
+          WEBSTORE_ZIP="intelli-browser-bridge-v${VERSION}-webstore.zip"
+
+          (cd stage_unpacked && zip -r9 "../release_output/${UNPACKED_ZIP}" .)
+          (cd stage_webstore && zip -r9 "../release_output/${WEBSTORE_ZIP}" .)
+          (cd release_output && sha256sum "${UNPACKED_ZIP}" "${WEBSTORE_ZIP}" > checksums-sha256.txt)
+
+          echo "unpacked_zip=${UNPACKED_ZIP}" >> "$GITHUB_OUTPUT"
+          echo "webstore_zip=${WEBSTORE_ZIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: intelli-browser-bridge-v${{ steps.meta.outputs.version }}
+          path: release_output/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Intelli Browser Bridge v${{ steps.meta.outputs.version }}
+          body: |
+            Intelli Browser Bridge Chrome Extension (`kbdjcdlfeoijcchepbldpldeaeijgibi`).
+
+            - Version: v${{ steps.meta.outputs.version }}
+            - Built from commit: ${{ github.sha }}
+            - `${{ steps.pkg.outputs.unpacked_zip }}` — for **Load unpacked** in Chrome/Brave/Edge (keeps pinned Extension ID `kbdjcdlfeoijcchepbldpldeaeijgibi`)
+            - `${{ steps.pkg.outputs.webstore_zip }}` — for Chrome Web Store upload (`"key"` removed)
+            - SHA256 checksums attached in `checksums-sha256.txt`
+          files: release_output/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
